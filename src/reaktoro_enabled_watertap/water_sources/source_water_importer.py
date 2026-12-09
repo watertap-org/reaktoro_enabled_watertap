@@ -41,12 +41,16 @@ def get_source_water_data(water_source=None, file_location=None):
 
     if alkalinity != None:
         alkalinity = float(alkalinity) * pyunits.mg / pyunits.L
+    dissolved_oxygen = data_dict.get("dissolved_oxygen (mg/L)", None)
+    if dissolved_oxygen is not None:
+        dissolved_oxygen = float(dissolved_oxygen) * pyunits.mg / pyunits.L
     feed_spec_dict = {
         "ion_concentrations": mass_comp_dict,
         "pH": pH,
         "pE": pE,
         "temperature": feed_temperature,
         "alkalinity_as_CaCO3": alkalinity,
+        "dissolved_oxygen": dissolved_oxygen,
     }
     if data_dict.get("flow_mass", None) is not None:
         feed_spec_dict["mass_flowrate"] = (

@@ -348,6 +348,8 @@ class MixerPhUnitData(WaterTapFlowsheetBlockData):
                     inlet_var.pressure = ref_stream.pressure.value
                     print("Propagated stream is ", ref_inlet)
                     self.mixer.pH[inlet].value = self.mixer.pH[f"{ref_inlet}"].value
+                    if self.config.track_pE:
+                        self.mixer.pE[inlet].value = self.mixer.pE[f"{ref_inlet}"].value
                     inlet_var.temperature.value = self.mixer.find_component(
                         f"{ref_inlet}_state"
                     )[0].temperature.value
@@ -356,6 +358,8 @@ class MixerPhUnitData(WaterTapFlowsheetBlockData):
                         inlet_var.temperature.value,
                     )
             self.mixer.pH["outlet"].value = self.mixer.pH[f"{ref_inlet}"].value
+            if self.config.track_pE:
+                self.mixer.pE["outlet"].value = self.mixer.pE[f"{ref_inlet}"].value
             self.mixer.mixed_state[0].temperature.value = self.mixer.find_component(
                 f"{ref_inlet}_state"
             )[0].temperature.value
@@ -365,10 +369,16 @@ class MixerPhUnitData(WaterTapFlowsheetBlockData):
         self.initialize_streams()
         self.mixer.pH.fix()
         self.mixer.pH["outlet"].unfix()
+        if self.config.track_pE:
+            self.mixer.pE.fix()
+            self.mixer.pE["outlet"].unfix()
         self.mixer.initialize()
         self.mixer.pH.unfix()
         for obj in self.fixed_streams:
             obj.unfix()
+
+        if self.config.track_pE:
+            self.mixer.pE.unfix()
         self.fixed_streams = []
         if self.config.add_reaktoro_chemistry:
             self.mixer_speciation_block.initialize()

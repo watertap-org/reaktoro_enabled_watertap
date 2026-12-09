@@ -157,6 +157,81 @@ class PrecipitationUnitData(WaterTapFlowsheetBlockData):
             """,
         ),
     )
+    CONFIG.declare(
+        "equilibrate_with_atmosphere",
+        ConfigValue(
+            default=False,
+            domain=bool,
+            description="Unit is open to atmosphere",
+            doc="""
+            If True, pressure equality between inlet and outlet is removed, and outlet (and waste) pressure
+            is fixed to atmospheric_pressure (e.g. softening in an open basin). Reaktoro chemistry is evaluated
+            at the outlet (atmospheric) pressure.
+            """,
+        ),
+    )
+    CONFIG.declare(
+        "atmospheric_pressure",
+        ConfigValue(
+            default=1 * pyunits.atm,
+            description="Atmospheric pressure",
+            doc="""
+            Pressure (with pyomo units) outlet is fixed to when equilibrate_with_atmosphere is True
+            """,
+        ),
+    )
+    CONFIG.declare(
+        "dissolve_oxygen_in_softening",
+        ConfigValue(
+            default=False,
+            domain=bool,
+            description="Equilibrate water with O2 in air",
+            doc="""
+            If True, the reaktoro block is opened to O2 gas at fixed O2 fugacity (system_state_modifier O2_fugacity),
+            O2 is taken up (or stripped) until equilibrium is reached (e.g. aeration in softening, which oxidizes
+            Mn and Fe). Requires a Reaktoro database that contains O2 (e.g. wateq4f.dat or phreeqc.dat),
+            and track_pE should be enabled to track redox state.
+            """,
+        ),
+    )
+    CONFIG.declare(
+        "O2_fugacity",
+        ConfigValue(
+            default=0.21,
+            description="Fugacity of O2 in air (bar)",
+            doc="""
+            O2 fugacity (bar) used when dissolve_oxygen_in_softening is True. 0.21 is a good default for
+            open basin at sea level and moderate temperature.
+            """,
+        ),
+    )
+
+    CONFIG.declare(
+        "oxygen_dose",
+        ConfigValue(
+            default=None,
+            description="Fixed dose of O2 added in softening",
+            doc="""
+            Dose of O2 (pyomo units, or float in mg/L) added to the water (e.g. aeration or pure O2 injection).
+            O2 is added to Reaktoro as a chemistry modifier, so final dissolved O2 is the result of equilibrium
+            (feed DO + dose - O2 consumed by oxidation of Mn, Fe etc.). Requires a Reaktoro database with O2
+            (e.g. wateq4f.dat) and track_pE should be enabled.
+            """,
+        ),
+    )
+    CONFIG.declare(
+        "dissolved_oxygen_target",
+        ConfigValue(
+            default=None,
+            description="Target dissolved O2 concentration at outlet",
+            doc="""
+            Dissolved O2 (pyomo units, or float in mg/L) at outlet after equilibrium. O2 is added to Reaktoro
+            as a chemistry modifier (oxygen_dose), and dose is solved for so dissolved O2 at equilibrium matches
+            the target. Note the dose can only add O2, so a target below what is reached without dosing
+            (feed DO - O2 consumed by oxidation) is infeasible.
+            """,
+        ),
+    )
 
     def build(self):
         super().build()
@@ -242,6 +317,27 @@ class PrecipitationUnitData(WaterTapFlowsheetBlockData):
                     f"{self.name}_reagent_{reagent}".replace(".", "_"),
                 )
         self.add_sludge_mass_estimation()
+        if self.config.equilibrate_with_atmosphere:
+            # break pressure equality between inlet and outlet, outlet pressure
+            # is fixed to atmospheric in set_fixed_operation, and propagates
+            # to treated and waste streams
+            self._get_first_control_volume().pressure_balance.deactivate()
+        if self.config.dissolve_oxygen_in_softening:
+            if not (
+                self.config.add_reaktoro_chemistry
+                or self.config.add_non_eq_reaktoro_chemistry
+            ):
+                raise ValueError(
+                    "dissolve_oxygen_in_softening requires add_reaktoro_chemistry or add_non_eq_reaktoro_chemistry"
+                )
+            self.precipitation_reactor.O2_fugacity = Var(
+                initialize=self.config.O2_fugacity,
+                units=pyunits.dimensionless,
+                doc="O2 fugacity (bar) water is equilibrated with",
+            )
+            self.precipitation_reactor.O2_fugacity.fix()
+        if self._has_oxygen_dosing():
+            self._build_oxygen_dosing()
         if self.config.add_reaktoro_chemistry:
             self.add_reaktoro_chemistry()
         elif self.config.add_non_eq_reaktoro_chemistry:
@@ -270,6 +366,151 @@ class PrecipitationUnitData(WaterTapFlowsheetBlockData):
             self.precipitation_reactor.waste,
             outlet_vars,
         )
+
+    def _get_first_control_volume(self):
+        """returns first control volume in reactor (dissolution reactor if reagents are added)"""
+        if self.precipitation_reactor.has_dissolution_reaction:
+            return self.precipitation_reactor.dissolution_reactor
+        return self.precipitation_reactor.precipitation_reactor
+
+    def _get_reaktoro_pressure(self):
+        """pressure at which reaktoro chemistry is evaluated, when open to atmosphere
+        we use outlet (atmospheric) pressure"""
+        cv = self._get_first_control_volume()
+        if self.config.equilibrate_with_atmosphere:
+            return cv.properties_out[0].pressure
+        return cv.properties_in[0].pressure
+
+    _O2_mw = 31.998 * pyunits.g / pyunits.mol
+    _O2_modifier = "O2_dose"
+
+    def _has_oxygen_dosing(self):
+        return (
+            self.config.oxygen_dose is not None
+            or self.config.dissolved_oxygen_target is not None
+        )
+
+    def _has_oxygen_target(self):
+        return self.config.dissolved_oxygen_target is not None
+
+    @staticmethod
+    def _to_mg_per_L(val):
+        if isinstance(val, (int, float)):
+            return float(val)
+        return value(pyunits.convert(val, to_units=pyunits.mg / pyunits.L))
+
+    def _build_oxygen_dosing(self):
+        """builds O2 dose (added to reaktoro as chemistry modifier), and if
+        dissolved_oxygen_target is provided, a constraint that sets dissolved O2
+        at equilibrium to target concentration, so dose can be solved for"""
+        oxygen_specs = [
+            self.config.oxygen_dose is not None,
+            self.config.dissolved_oxygen_target is not None,
+            self.config.dissolve_oxygen_in_softening,
+        ]
+        if sum(oxygen_specs) > 1:
+            raise ValueError(
+                "Provide only one of oxygen_dose, dissolved_oxygen_target, or dissolve_oxygen_in_softening"
+            )
+        if not (
+            self.config.add_reaktoro_chemistry
+            or self.config.add_non_eq_reaktoro_chemistry
+        ):
+            raise ValueError(
+                "oxygen_dose and dissolved_oxygen_target require add_reaktoro_chemistry or add_non_eq_reaktoro_chemistry"
+            )
+        flow_vol_in = (
+            self._get_first_control_volume().properties_in[0].flow_vol_phase["Liq"]
+        )
+        # vars are placed on unit (not reactor) so reactor initialization
+        # is not affected by target constraint
+        self.oxygen_dose = Var(
+            initialize=1,
+            bounds=(0, None),
+            units=pyunits.mg / pyunits.L,
+            doc="Dose of O2 added",
+        )
+        self.flow_mol_O2_added = Var(
+            initialize=1e-5,
+            bounds=(0, None),
+            units=pyunits.mol / pyunits.s,
+            doc="Molar flow of O2 added",
+        )
+        self.eq_flow_mol_O2_added = Constraint(
+            expr=self.flow_mol_O2_added
+            == pyunits.convert(
+                self.oxygen_dose * flow_vol_in / self._O2_mw,
+                to_units=pyunits.mol / pyunits.s,
+            )
+        )
+        if self._has_oxygen_target():
+            self.dissolved_oxygen_target = Var(
+                initialize=self._to_mg_per_L(self.config.dissolved_oxygen_target),
+                units=pyunits.mg / pyunits.L,
+                doc="Target dissolved O2 at outlet",
+            )
+            self.dissolved_oxygen_target.fix()
+            self.flow_mol_dissolved_O2_out = Var(
+                initialize=1e-5,
+                units=pyunits.mol / pyunits.s,
+                doc="Molar flow of dissolved O2 at outlet (from Reaktoro)",
+            )
+            self.dissolved_oxygen_out = Expression(
+                expr=pyunits.convert(
+                    self.flow_mol_dissolved_O2_out
+                    * self._O2_mw
+                    / self.precipitation_reactor.precipitation_reactor.properties_out[
+                        0
+                    ].flow_vol_phase["Liq"],
+                    to_units=pyunits.mg / pyunits.L,
+                ),
+                doc="Dissolved O2 at outlet",
+            )
+            # dissolved O2 in treated water (outlet flow volume) matches target
+            self.eq_dissolved_oxygen_target = Constraint(
+                expr=self.dissolved_oxygen_out == self.dissolved_oxygen_target
+            )
+
+    def _add_oxygen_dose_to_reaktoro(self, chemistry_modifier, modifiers, outputs):
+        """adds O2 dose as chemistry modifier (and dissolved O2 output when
+        target is used), returns copy of modifier definitions with O2 dose"""
+        if modifiers is None:
+            modifiers = {}
+        else:
+            modifiers = dict(modifiers)
+        if self._has_oxygen_dosing():
+            modifiers[self._O2_modifier] = {"O": 2}
+            chemistry_modifier[self._O2_modifier] = self.flow_mol_O2_added
+            if self._has_oxygen_target() and outputs is not None:
+                outputs[("speciesAmount", "O2")] = self.flow_mol_dissolved_O2_out
+        if modifiers == {}:
+            return None
+        return modifiers
+
+    def _estimate_oxygen_dose(self):
+        """estimates O2 dose (mg/L) for initialization and scaling, for target
+        we add O2 required to oxidize Mn and Fe (assumes Mn_2+ -> MnO2, Fe_2+ -> Fe(OH)3)
+        """
+        if self.config.oxygen_dose is not None:
+            return self._to_mg_per_L(self.config.oxygen_dose)
+        dose = self._to_mg_per_L(self.config.dissolved_oxygen_target)
+        cv_in = self._get_first_control_volume().properties_in[0]
+        flow_vol = value(cv_in.flow_vol_phase["Liq"])
+        demand = {"Mn_2+": 0.5, "Fe_2+": 0.25}  # mol O2 per mol ion
+        if flow_vol is not None and flow_vol > 0:
+            for ion, mol_O2 in demand.items():
+                if ("Liq", ion) in cv_in.flow_mol_phase_comp:
+                    flow = value(cv_in.flow_mol_phase_comp["Liq", ion])
+                    # mol/s * g/mol / (m3/s) = g/m3 = mg/L
+                    dose += flow * mol_O2 * 31.998 / flow_vol
+        return max(dose, 0.1)
+
+    def _add_oxygen_modifier(self, reaktoro_options):
+        """opens reaktoro block to O2 at fixed fugacity"""
+        if self.config.dissolve_oxygen_in_softening:
+            reaktoro_options.system_state_modifier_option(
+                "O2_fugacity", self.precipitation_reactor.O2_fugacity
+            )
 
     def build_equality_ph_pe_constraints(self):
         self.eq_outlet_pH = Constraint(
@@ -374,7 +615,7 @@ class PrecipitationUnitData(WaterTapFlowsheetBlockData):
         )
         self.reaktoro_options.system_state_option(
             "pressure",
-            self.precipitation_reactor.dissolution_reactor.properties_in[0].pressure,
+            self._get_reaktoro_pressure(),
         )
         self.reaktoro_options.system_state_option(
             "pH", self.precipitation_reactor.pH["inlet"]
@@ -393,10 +634,15 @@ class PrecipitationUnitData(WaterTapFlowsheetBlockData):
             "phase_components": list(self.selected_precipitants.keys())
         }
         self.reaktoro_options["register_new_chemistry_modifiers"] = (
-            self.config.viable_reagents.get_reaktoro_chemistry_modifiers()
+            self._add_oxygen_dose_to_reaktoro(
+                reagents,
+                self.config.viable_reagents.get_reaktoro_chemistry_modifiers(),
+                self.rkt_block_outputs,
+            )
         )
         self.reaktoro_options["chemistry_modifier"] = reagents
         self.reaktoro_options["outputs"] = self.rkt_block_outputs
+        self._add_oxygen_modifier(self.reaktoro_options)
         self.reaktoro_options.update_with_user_options(self.config.reaktoro_options)
 
         self.precipitation_block = ReaktoroBlock(**self.reaktoro_options)
@@ -486,7 +732,7 @@ class PrecipitationUnitData(WaterTapFlowsheetBlockData):
         )
         reaktoro_options.system_state_option(
             "pressure",
-            self.precipitation_reactor.dissolution_reactor.properties_in[0].pressure,
+            self._get_reaktoro_pressure(),
         )
         reaktoro_options.system_state_option(
             "pH", self.precipitation_reactor.pH["inlet"]
@@ -504,9 +750,12 @@ class PrecipitationUnitData(WaterTapFlowsheetBlockData):
                 0
             ].flow_mol_phase_comp,
         )
-        reaktoro_options["register_new_chemistry_modifiers"] = chem_modifiers
+        reaktoro_options["register_new_chemistry_modifiers"] = (
+            self._add_oxygen_dose_to_reaktoro(reagents, chem_modifiers, None)
+        )
         reaktoro_options["chemistry_modifier"] = reagents
         reaktoro_options["outputs"] = self.eq_rkt_outputs
+        self._add_oxygen_modifier(reaktoro_options)
         reaktoro_options.update_with_user_options(self.config.reaktoro_options)
 
         self.eq_precipitation_block = ReaktoroBlock(**reaktoro_options)
@@ -518,13 +767,13 @@ class PrecipitationUnitData(WaterTapFlowsheetBlockData):
         )
         non_eq_reaktoro_options.system_state_option(
             "pressure",
-            self.precipitation_reactor.dissolution_reactor.properties_in[0].pressure,
+            self._get_reaktoro_pressure(),
         )
         non_eq_reaktoro_options.system_state_option(
             "pH", self.precipitation_reactor.pH["inlet"]
         )
         if self.config.track_pE:
-            reaktoro_options.system_state_option(
+            non_eq_reaktoro_options.system_state_option(
                 "pE", self.precipitation_reactor.pE["inlet"]
             )
         non_eq_reaktoro_options.aqueous_phase_option(
@@ -534,10 +783,13 @@ class PrecipitationUnitData(WaterTapFlowsheetBlockData):
             ].flow_mol_phase_comp,
         )
         non_eq_reaktoro_options["register_new_chemistry_modifiers"] = (
-            chem_modifier_for_solids
+            self._add_oxygen_dose_to_reaktoro(
+                reagents_and_solids, chem_modifier_for_solids, self.non_eq_rkt_outputs
+            )
         )
         non_eq_reaktoro_options["chemistry_modifier"] = reagents_and_solids
         non_eq_reaktoro_options["outputs"] = self.non_eq_rkt_outputs
+        self._add_oxygen_modifier(non_eq_reaktoro_options)
         non_eq_reaktoro_options.update_with_user_options(self.config.reaktoro_options)
 
         self.non_eq_precipitation_block = ReaktoroBlock(**non_eq_reaktoro_options)
@@ -565,6 +817,18 @@ class PrecipitationUnitData(WaterTapFlowsheetBlockData):
 
             self.precipitation_reactor.flow_mol_reagent[reagent].setlb(0)
 
+        if self._has_oxygen_dosing():
+            self.oxygen_dose.value = self._estimate_oxygen_dose()
+            if self._has_oxygen_target():
+                # dose is solved for to meet target dissolved O2
+                self.oxygen_dose.unfix()
+                self.dissolved_oxygen_target.fix()
+            else:
+                self.oxygen_dose.fix()
+        if self.config.equilibrate_with_atmosphere:
+            self._get_first_control_volume().properties_out[0].pressure.fix(
+                self.config.atmospheric_pressure
+            )
         self.precipitation_reactor.waste_mass_frac_precipitate.fix(0.2)
         for phase, ion in self.precipitation_reactor.separator.waste_state[
             0.0
@@ -706,6 +970,8 @@ class PrecipitationUnitData(WaterTapFlowsheetBlockData):
                 iscale.set_scaling_factor(
                     self.precipitation_reactor.reagent_cost[reagent], 10
                 )
+        if self._has_oxygen_dosing():
+            self._scale_oxygen_dosing()
         iscale.set_scaling_factor(self.precipitation_reactor.pH, 1)
         if self.config.track_pE:
             iscale.set_scaling_factor(self.precipitation_reactor.pE, 1)
@@ -738,7 +1004,56 @@ class PrecipitationUnitData(WaterTapFlowsheetBlockData):
                 self.precipitation_reactor.eq_hardness["Total"], 1
             )
 
+    def _scale_oxygen_dosing(self):
+        # nominal flow volume (m3/s) from default H2O scaling
+        flow_vol = (
+            1
+            / self.config.default_property_package._default_scaling_factors[
+                "flow_mol_phase_comp", ("Liq", "H2O")
+            ]
+            * 18.015e-3
+            / 1000
+        )
+
+        def flow_mol_scale(dose_mg_L):
+            # mg/L = g/m3 -> mol/s
+            return 1 / (dose_mg_L * flow_vol / 31.998)
+
+        dose = self._estimate_oxygen_dose()
+        iscale.set_scaling_factor(self.oxygen_dose, 1 / dose)
+        iscale.set_scaling_factor(self.flow_mol_O2_added, flow_mol_scale(dose))
+        iscale.constraint_scaling_transform(
+            self.eq_flow_mol_O2_added, flow_mol_scale(dose)
+        )
+        if self._has_oxygen_target():
+            target = max(self._to_mg_per_L(self.config.dissolved_oxygen_target), 0.1)
+            iscale.set_scaling_factor(self.dissolved_oxygen_target, 1 / target)
+            iscale.set_scaling_factor(
+                self.flow_mol_dissolved_O2_out, flow_mol_scale(target)
+            )
+            iscale.constraint_scaling_transform(
+                self.eq_dissolved_oxygen_target, 1 / target
+            )
+
+    def _initialize_oxygen_dose(self):
+        # inlet state is known now, update dose estimate
+        dose = self._estimate_oxygen_dose()
+        if not self.oxygen_dose.fixed:
+            self.oxygen_dose.value = dose
+        self.flow_mol_O2_added.value = value(
+            pyunits.convert(
+                self.oxygen_dose
+                * self._get_first_control_volume()
+                .properties_in[0]
+                .flow_vol_phase["Liq"]
+                / self._O2_mw,
+                to_units=pyunits.mol / pyunits.s,
+            )
+        )
+
     def initialize_unit(self, **kwargs):
+        if self._has_oxygen_dosing():
+            self._initialize_oxygen_dose()
         for phase, data in self.selected_precipitants.items():
             # assume that only fraction of ions will actually precipitate
             flow = (
@@ -838,8 +1153,19 @@ class PrecipitationUnitData(WaterTapFlowsheetBlockData):
             "Waste state": get_ion_comp(
                 self.precipitation_reactor.separator.waste_state[0],
                 self.precipitation_reactor.pH["outlet"],
+                get_pe("outlet"),
             ),
         }
+        if self.config.dissolve_oxygen_in_softening:
+            model_state_dict["Treated state"][
+                "O2 fugacity (bar)"
+            ] = self.precipitation_reactor.O2_fugacity
+        if self._has_oxygen_dosing():
+            model_state_dict["Treated state"]["O2 dose (mg/L)"] = self.oxygen_dose
+            if self._has_oxygen_target():
+                model_state_dict["Treated state"][
+                    "Dissolved O2 (mg/L)"
+                ] = self.dissolved_oxygen_out
         if hasattr(self, "rkt_block_outputs"):
             model_state_dict["Reaktoro outputs"] = self.rkt_block_outputs
         if hasattr(self, "eq_rkt_outputs"):

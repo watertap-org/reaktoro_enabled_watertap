@@ -124,7 +124,20 @@ class MultiCompFeedData(WaterTapFlowsheetBlockData):
             default=None,
             description="pE of feed",
             doc="""
-                Provide feed pE, specify either a float value, or True (bool) to have Reaktoro reconcile it for you. 
+                Provide feed pE, specify either a float value, or True (bool) to have Reaktoro reconcile it for you.
+            """,
+        ),
+    )
+    CONFIG.declare(
+        "dissolved_oxygen",
+        ConfigValue(
+            default=None,
+            description="Dissolved oxygen (DO) in feed",
+            doc="""
+                Provide measured dissolved oxygen of feed with pyomo units (e.g. 1*pyunits.mg/pyunits.L),
+                floats are assumed to be in mg/L. DO is supplied to Reaktoro during reconciliation to define redox state
+                of the feed, and pE is reconciled from it (pE should be None or True, as only one redox spec can be used).
+                Requires a Reaktoro database that contains O2 (e.g. wateq4f.dat or phreeqc.dat).
             """,
         ),
     )
@@ -180,9 +193,54 @@ class MultiCompFeedData(WaterTapFlowsheetBlockData):
         ),
     )
 
+    def _has_dissolved_oxygen(self):
+        return self.config.dissolved_oxygen is not None
+
+    def _reconcile_pE(self):
+        """pE is reconciled by Reaktoro if user requested it, or if DO defines redox state"""
+        return self.config.pE is True or self._has_dissolved_oxygen()
+
+    def _has_pE(self):
+        return (
+            self.config.pE is not None and self.config.pE is not False
+        ) or self._has_dissolved_oxygen()
+
+    def _build_dissolved_oxygen_vars(self, block):
+        """Builds DO (mg/L) var, and DO on molar flow basis (mol/s) as required by
+        Reaktoro (same basis as composition)"""
+        block.dissolved_O2 = Var(
+            initialize=1,
+            units=pyunits.mg / pyunits.L,
+            doc="Dissolved oxygen",
+        )
+        block.flow_mol_dissolved_O2 = Var(
+            initialize=1e-5,
+            bounds=(0, None),
+            units=pyunits.mol / pyunits.s,
+            doc="Molar flow of dissolved oxygen",
+        )
+        block.eq_flow_mol_dissolved_O2 = Constraint(
+            expr=block.flow_mol_dissolved_O2
+            == pyunits.convert(
+                block.dissolved_O2
+                * block.properties[0].flow_vol_phase["Liq"]
+                / (31.998 * pyunits.g / pyunits.mol),
+                to_units=pyunits.mol / pyunits.s,
+            )
+        )
+
     def build(self):
         super().build()
-
+        if (
+            self._has_dissolved_oxygen()
+            and self.config.pE is not None
+            and not isinstance(self.config.pE, bool)
+        ):
+            raise ValueError(
+                "Provide either pE or dissolved_oxygen for the feed, not both, "
+                "as only one redox specification can be used. Set pE to None or True "
+                "to reconcile pE from dissolved oxygen."
+            )
         self.feed = Feed(property_package=self.config.default_property_package)
         self.feed.properties[0].flow_vol_phase["Liq"]
 
@@ -190,7 +248,9 @@ class MultiCompFeedData(WaterTapFlowsheetBlockData):
             initialize=self.config.pH, bounds=(0, 13), units=pyunits.dimensionless
         )
         fs_vars = {"pH": self.feed.pH}
-        if self.config.pE is not None and self.config.pE != False:
+        if self._has_dissolved_oxygen():
+            self._build_dissolved_oxygen_vars(self.feed)
+        if self._has_pE():
             self.feed.pE = Var(
                 initialize=1,
                 bounds=(None, None),
@@ -230,8 +290,13 @@ class MultiCompFeedData(WaterTapFlowsheetBlockData):
             ] = self.config.mass_flowrate  # approximate
         if self.config.pE is not None and isinstance(self.config.pE, bool) == False:
             block.pE.fix(self.config.pE)
-        elif self.config.pE == True:
+        elif self._reconcile_pE():
             block.pE.fix()
+        if self._has_dissolved_oxygen():
+            dissolved_oxygen = self.config.dissolved_oxygen
+            if isinstance(dissolved_oxygen, (int, float)):
+                dissolved_oxygen = dissolved_oxygen * pyunits.mg / pyunits.L
+            block.dissolved_O2.fix(dissolved_oxygen)
         block.properties[0].pressure.fix(self.config.pressure)
         block.properties[0].temperature.fix(self.config.temperature)
         block.pH.fix(self.config.pH)
@@ -256,17 +321,20 @@ class MultiCompFeedData(WaterTapFlowsheetBlockData):
         sub_model.fs.feed = Feed(property_package=self.config.default_property_package)
         sub_model.fs.feed.pH = Var(units=pyunits.dimensionless)
         iscale.set_scaling_factor(sub_model.fs.feed.pH, 1)
-        if self.config.pE is not None:
+        if self._has_pE():
             sub_model.fs.feed.pE = Var(
-                initialize=0,
+                initialize=1 if self.config.pE is True else 0,
                 units=pyunits.dimensionless,
             )
-            sub_model.fs.feed.pE.fix(self.config.pE)
             iscale.set_scaling_factor(sub_model.fs.feed.pE, 1)
+        if self._has_dissolved_oxygen():
+            self._build_dissolved_oxygen_vars(sub_model.fs.feed)
         sub_model.fs.feed.alkalinity_as_CaCO3 = Var(units=pyunits.mg / pyunits.L)
         iscale.set_scaling_factor(sub_model.fs.feed.alkalinity_as_CaCO3, 1)
         # set its conditions
         self.set_fixed_operation(alt_block=sub_model.fs.feed)
+        if self._has_dissolved_oxygen():
+            self._scale_dissolved_oxygen_vars(sub_model.fs.feed)
 
         iscale.calculate_scaling_factors(sub_model)
         # make sure we scale before solve
@@ -288,7 +356,7 @@ class MultiCompFeedData(WaterTapFlowsheetBlockData):
         outputs = {("charge", None): sub_model.fs.feed.charge}
 
         outputs[("alkalinityAsCaCO3", None)] = sub_model.fs.feed.alkalinity_as_CaCO3
-        if self.config.pE is not None and self.config.pE is True:
+        if self._reconcile_pE():
             outputs[("pE", None)] = sub_model.fs.feed.pE
             sub_model.fs.feed.pE.unfix()
         sub_model.fs.feed.properties[0].conc_mass_phase_comp[
@@ -307,6 +375,11 @@ class MultiCompFeedData(WaterTapFlowsheetBlockData):
         reaktoro_options.system_state_option("pH", sub_model.fs.feed.pH)
         if self.config.pE is not None and isinstance(self.config.pE, bool) == False:
             reaktoro_options.system_state_option("pE", sub_model.fs.feed.pE)
+        if self._has_dissolved_oxygen():
+            # DO defines redox state of feed, pE is reconciled from it
+            reaktoro_options.system_state_option(
+                "dissolved_O2", sub_model.fs.feed.flow_mol_dissolved_O2
+            )
         reaktoro_options.aqueous_phase_option(
             "composition",
             sub_model.fs.feed.properties[0].flow_mol_phase_comp,
@@ -345,7 +418,7 @@ class MultiCompFeedData(WaterTapFlowsheetBlockData):
         solver = get_cyipopt_watertap_solver()
         _log.info("Reconciling feed with reaktoro")
         result = solver.solve(sub_model.fs.feed, tee=True)
-        if self.config.pE is not None and self.config.pE is True:
+        if self._reconcile_pE():
             sub_model.fs.feed.pE.fix()
         assert_optimal_termination(result)
 
@@ -354,11 +427,15 @@ class MultiCompFeedData(WaterTapFlowsheetBlockData):
 
         for v in sub_model.fs.component_data_objects(Var):
             v_n = replace_name(v.name, "fs.feed", "feed")
-            self.find_component(v_n).value = v.value
+            main_var = self.find_component(v_n)
+            if main_var is None:
+                # var only exists on sub model (e.g. reaktoro block vars)
+                continue
+            main_var.value = v.value
             if v.fixed:
-                self.find_component(v_n).fix()
+                main_var.fix()
             else:
-                self.find_component(v_n).unfix()
+                main_var.unfix()
 
         _log.info("Reconciliation complete")
         balanced_con = value(
@@ -377,8 +454,12 @@ class MultiCompFeedData(WaterTapFlowsheetBlockData):
             f"Increased {self.config.charge_balance_ion} from {initial_con} to {balanced_con} g/L)"
         )
         _log.info(f"Reconciled alkalinity is {self.feed.alkalinity_as_CaCO3.value}")
-        if self.config.pE is not None and self.config.pE is True:
+        if self._reconcile_pE():
             _log.info(f"Reconciled pE is {self.feed.pE.value}")
+        if self._has_dissolved_oxygen():
+            _log.info(
+                f"pE reconciled using dissolved oxygen of {self.feed.dissolved_O2.value} mg/L"
+            )
         self.feed.properties[0].conc_mass_phase_comp[
             "Liq", self.config.charge_balance_ion
         ].fix()
@@ -396,9 +477,19 @@ class MultiCompFeedData(WaterTapFlowsheetBlockData):
 
     def scale_before_initialization(self, **kwargs):
         iscale.set_scaling_factor(self.feed.pH, 1)
-        if self.find_component("pE") is not None:
+        if self.feed.find_component("pE") is not None:
             iscale.set_scaling_factor(self.feed.pE, 1)
+        if self._has_dissolved_oxygen():
+            self._scale_dissolved_oxygen_vars(self.feed)
         self.scale_feed()
+
+    def _scale_dissolved_oxygen_vars(self, block):
+        """scales DO vars, should be called after block was solved,
+        so molar flow of DO is known"""
+        iscale.set_scaling_factor(block.dissolved_O2, 1 / block.dissolved_O2.value)
+        sf = 1 / block.flow_mol_dissolved_O2.value
+        iscale.set_scaling_factor(block.flow_mol_dissolved_O2, sf)
+        iscale.constraint_scaling_transform(block.eq_flow_mol_dissolved_O2, sf)
 
     def scale_feed(self):
         for idx in self.feed.properties[0].flow_mol_phase_comp:
@@ -434,8 +525,10 @@ class MultiCompFeedData(WaterTapFlowsheetBlockData):
                     0
                 ].conc_mass_phase_comp[phase, ion]
         model_state["Composition"]["pH"] = self.feed.pH
-        if self.config.pE is not None and self.config.pE != False:
+        if self._has_pE():
             model_state["Composition"]["pE"] = self.feed.pE
+        if self._has_dissolved_oxygen():
+            model_state["Composition"]["Dissolved oxygen"] = self.feed.dissolved_O2
         model_state["Composition"]["Alkalinity"] = self.feed.alkalinity_as_CaCO3
         model_state["Physical state"]["Temperature"] = self.feed.properties[
             0
