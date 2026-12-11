@@ -12,7 +12,7 @@ dynamic = ["version"]
 dependencies = [
     "pyomo",
     "idaes-pse>=2.5.0",
-    "watertap>=1.0.0",
+    "watertap>=1.7.0", # MCAS compatible RO (watertap PR #1836)
     "psPlotKit @ git+https://github.com/avdudchenko/psPlotKit.git@v0.24",
     "reaktoro-pse @ git+https://github.com/watertap-org/reaktoro-pse.git",
     "parameter-sweep @ git+https://github.com/watertap-org/parameter-sweep.git", # grab latest version

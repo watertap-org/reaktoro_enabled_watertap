@@ -43,12 +43,13 @@ from pyomo.environ import (
     TransformationFactory,
     units as pyunits,
 )
-from watertap.property_models.multicomp_aq_sol_prop_pack import (
+from reaktoro_enabled_watertap.property_models.multicomp_aq_sol_prop_pack import (
     MCASParameterBlock,
     ActivityCoefficientModel,
     DensityCalculation,
+    OsmoticPressureCalculation,
+    ViscosityCalculation,
 )
-from watertap.property_models.seawater_prop_pack import SeawaterParameterBlock
 from idaes.core.util.model_statistics import degrees_of_freedom
 
 from watertap.costing import WaterTAPCosting
@@ -205,7 +206,10 @@ def build_model(
         else:
             feed_specs["volumetric_flowrate"] = feed_flow_rate
     mcas_props["activity_coefficient_model"] = ActivityCoefficientModel.ideal
-    mcas_props["density_calculation"] = DensityCalculation.constant
+    # seawater density, osmotic pressure and viscosity (used by RO)
+    mcas_props["density_calculation"] = DensityCalculation.seawater
+    mcas_props["osmotic_pressure_calculation"] = OsmoticPressureCalculation.seawater
+    mcas_props["viscosity_calculation"] = ViscosityCalculation.seawater
 
     m = ConcreteModel()
     m.water_case = water_case
@@ -231,7 +235,6 @@ def build_model(
     m.fs = FlowsheetBlock()
     m.fs.costing = WaterTAPCosting()
     m.fs.properties = MCASParameterBlock(**mcas_props)
-    m.fs.ro_properties = SeawaterParameterBlock()
     m.fs.feed = MultiCompFeed(
         default_property_package=m.fs.properties,
         reconcile_using_reaktoro=True,
@@ -289,7 +292,6 @@ def build_model(
     m.fs.ro_unit = MultiCompROUnit(
         default_property_package=m.fs.properties,
         default_costing_package=m.fs.costing,
-        ro_property_package=m.fs.ro_properties,
         selected_scalants={"Calcite": 1, "Gypsum": 1},
         use_interfacecomp_for_effluent_pH=True,
         reaktoro_options=rkt_options,
@@ -312,7 +314,6 @@ def build_model(
         m.fs.hpro_unit = MultiCompROUnit(
             default_property_package=m.fs.properties,
             default_costing_package=m.fs.costing,
-            ro_property_package=m.fs.ro_properties,
             selected_scalants={"Calcite": 1, "Gypsum": 1},
             reaktoro_options=rkt_options,
             use_interfacecomp_for_effluent_pH=True,
@@ -483,11 +484,11 @@ def fix_and_scale(m):
     max_ph = 11
     iscale.calculate_scaling_factors(m)
     m.fs.softening_unit.precipitation_reactor.alkalinity.setlb(10)
-    m.fs.ro_unit.ro_feed.pH.setlb(6)
-    m.fs.ro_unit.ro_feed.pH.setub(max_ph)
+    m.fs.ro_unit.feed_pH.setlb(6)
+    m.fs.ro_unit.feed_pH.setub(max_ph)
     if m.fs.find_component("hp_pump_unit") is not None:
-        m.fs.hpro_unit.ro_feed.pH.setlb(6)
-        m.fs.hpro_unit.ro_feed.pH.setub(max_ph)
+        m.fs.hpro_unit.feed_pH.setlb(6)
+        m.fs.hpro_unit.feed_pH.setub(max_ph)
     m.fs.softening_unit.precipitation_reactor.pH["outlet"].setlb(6)
     m.fs.softening_unit.precipitation_reactor.pH["outlet"].setub(max_ph)
     assert degrees_of_freedom(m) == 0
