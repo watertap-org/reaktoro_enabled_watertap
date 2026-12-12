@@ -10,7 +10,7 @@ treatment_sweep:
       value: 5000
       units: 'm**3/day'      
     system_costing: 'Amusat_et_al_2024'
-    rkt_hessian_type: 'LBFGS'
+    rkt_hessian_type: 'SR1'
     bfgs_initialization_type: 'GaussNewton'
   build_loop:
     water_sim_cases:

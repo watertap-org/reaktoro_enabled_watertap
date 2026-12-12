@@ -114,7 +114,7 @@ def main(
             hpro=hpro,
             softening_reagents=["Na2CO3", "CaO"],
             acidification_reagents=["HCl", "H2SO4"],
-            rkt_hessian_type="LBFGS",
+            rkt_hessian_type="SR1",
             bfgs_initialization_type="GaussNewton",
             system_costing="Amusat_et_al_2024",
         )
@@ -129,7 +129,10 @@ def main(
 
 
 def enable_multi_process_reaktoro(
-    m, rkt_hessian_type="LBFGS", bfgs_initialization_type="GaussNewton"
+    m,
+    rkt_hessian_type="SR1",
+    bfgs_initialization_type="GaussNewton",
+    rkt_backend="trust_region",
 ):
     """Enables use of parallel solves for reaktoro blocks,
     in RO mode there will be 3 reaktoro blocks
@@ -158,6 +161,7 @@ def enable_multi_process_reaktoro(
 
     m.reaktoro_manager = ReaktoroBlockManager(
         hessian_options=opt,
+        backend=rkt_backend,
     )
 
     rkt_options["reaktoro_block_manager"] = m.reaktoro_manager
@@ -168,12 +172,13 @@ def build_model(
     water_case,
     multi_process_reaktoro=True,
     hpro=False,
-    rkt_hessian_type="LBFGS",
+    rkt_hessian_type="SR1",
     bfgs_initialization_type="GaussNewton",
     softening_reagents=["Na2CO3", "CaO"],
     acidification_reagents=["HCl", "H2SO4"],
     feed_flow_rate=5000 * pyunits.m**3 / pyunits.day,
     system_costing="watertap_default",
+    rkt_backend="trust_region",
 ):
     """Builds the flowsheet model for the softening-acidification-RO process.
     Args:
@@ -191,10 +196,12 @@ def build_model(
                 - BFGS_mod - modified BFGS
                 - BFGS_damp - damped BFGS
                 - BFGS_ipopt - BFGS with ipopt update step
+                - SR1 - symmetric rank one update (default)
         softening_reagents (list): List of reagents to use in the softening unit.
         acidification_reagents (list): List of reagents to use in the acidification unit.
         feed_flow_rate: volumetric flow rate of the feed water to the system.
         system_costing (str): Costing method for softening and acidification units. (watertap_default, or Amusat_et_al_2024)
+        rkt_backend (str): reaktoro-pse solve backend, trust_region (default) or graybox.
     """
 
     mcas_props, feed_specs = get_source_water_data(water_case)
@@ -220,16 +227,17 @@ def build_model(
         m.solver_limited_memory = False
     m.solver_limited_memory_scalar = bfgs_initialization_type
     rkt_options = {
+        "backend": rkt_backend,
         "hessian_options": {
             "hessian_type": rkt_hessian_type,
             "bfgs_initialization_type": bfgs_initialization_type,
-        }
+        },
     }
     if bfgs_initialization_type == "constant":
         rkt_options["hessian_options"]["bfgs_init_const_hessian_value"] = 1e-16
     if multi_process_reaktoro:
         rkt_options = enable_multi_process_reaktoro(
-            m, rkt_hessian_type, bfgs_initialization_type
+            m, rkt_hessian_type, bfgs_initialization_type, rkt_backend
         )
 
     m.fs = FlowsheetBlock()

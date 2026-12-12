@@ -14,7 +14,8 @@ dependencies = [
     "idaes-pse>=2.5.0",
     "watertap>=1.7.0", # MCAS compatible RO (watertap PR #1836)
     "psPlotKit @ git+https://github.com/avdudchenko/psPlotKit.git@v0.24",
-    "reaktoro-pse @ git+https://github.com/watertap-org/reaktoro-pse.git",
+    # TEMP: trust region backend (reaktoro-pse PR #56); revert to watertap-org main once merged
+    "reaktoro-pse @ git+https://github.com/avdudchenko/reaktoro-pse.git@f0a140516d441afd707ca928ff9fbe51e7075e95",
     "parameter-sweep @ git+https://github.com/watertap-org/parameter-sweep.git", # grab latest version
 ]
 
