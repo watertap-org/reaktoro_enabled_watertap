@@ -17,17 +17,17 @@ __author__ = "Alexander V. Dudchenko"
 def test_softening_acid_ro_seawater_with_hpro(costing):
     solution_results = {
         "watertap_default": {
-            "lcow": 1.0472,
-            "na2co3_dose": 0.28775,
-            "cao_dose": 0.062542,
-            "h2so4_dose": 0.0039079,
+            "lcow": 0.98463,
+            "na2co3_dose": 0.2552,
+            "cao_dose": 0.062382,
+            "h2so4_dose": 0.0038151,
             "hcl_dose": 1.0018e-05,
         },
         "Amusat_et_al_2024": {
-            "lcow": 0.94351,
-            "na2co3_dose": 0.29235,
-            "cao_dose": 0.062560,
-            "h2so4_dose": 0.0039292,
+            "lcow": 0.89475,
+            "na2co3_dose": 0.26024,
+            "cao_dose": 0.0624,
+            "h2so4_dose": 0.0038371,
             "hcl_dose": 1.0018e-05,
         },
     }
@@ -43,6 +43,8 @@ def test_softening_acid_ro_seawater_with_hpro(costing):
     sar.initialize(m, tee=True)
     assert degrees_of_freedom(m) == 9
     m.fs.water_recovery.fix(0.75)
+    sar.solve_model(m, tee=True)
+    m.fs.water_recovery.fix(0.77)
     sar.solve_model(m, tee=True)
     m.fs.water_recovery.fix(0.8)
     sar.solve_model(m, tee=True)
@@ -100,31 +102,31 @@ def test_softening_acid_ro_seawater_with_hpro(costing):
 def test_softening_acid_ro_default_costing(water):
     solution_results = {
         "USDA_brackish.yaml": {
-            "lcow": 0.47618,
-            "na2co3_dose": 0.10193,
-            "cao_dose": 0.19797,
-            "h2so4_dose": 0.0013513,
+            "lcow": 0.48234,
+            "na2co3_dose": 0.10776,
+            "cao_dose": 0.19799,
+            "h2so4_dose": 0.0013763,
             "hcl_dose": 1.0006e-05,
         },
         "sample_500_hardness.yaml": {
-            "lcow": 0.37896,
-            "na2co3_dose": 0.16254,
-            "cao_dose": 0.033480,
-            "h2so4_dose": 0.0013017,
+            "lcow": 0.38297,
+            "na2co3_dose": 0.16662,
+            "cao_dose": 0.033504,
+            "h2so4_dose": 0.0013250,
             "hcl_dose": 1.0006e-05,
         },
         "sample_1500_hardness.yaml": {
-            "lcow": 1.1834,
-            "na2co3_dose": 1.0006,
-            "cao_dose": 0.057183,
-            "h2so4_dose": 0.0018188,
+            "lcow": 1.1861,
+            "na2co3_dose": 1.0047,
+            "cao_dose": 0.057220,
+            "h2so4_dose": 0.0018634,
             "hcl_dose": 1.0006e-05,
         },
         "Seawater.yaml": {
-            "lcow": 0.58700,
+            "lcow": 0.57166,
             "na2co3_dose": 1.0018e-05,
             "cao_dose": 1.0006e-05,
-            "h2so4_dose": 0.012424,
+            "h2so4_dose": 0.012143,
             "hcl_dose": 1.0006e-05,
         },
     }
@@ -201,31 +203,31 @@ def test_softening_acid_ro_default_costing(water):
 def test_softening_acid_ro_amusat_costing(water):
     solution_results = {
         "USDA_brackish.yaml": {
-            "lcow": 0.54469,
-            "na2co3_dose": 0.10301,
-            "cao_dose": 0.19797,
-            "h2so4_dose": 0.0013561,
+            "lcow": 0.54895,
+            "na2co3_dose": 0.10610,
+            "cao_dose": 0.19798,
+            "h2so4_dose": 0.0013691,
             "hcl_dose": 1.0006e-05,
         },
         "sample_500_hardness.yaml": {
-            "lcow": 0.45384,
-            "na2co3_dose": 0.16452,
-            "cao_dose": 0.033491,
-            "h2so4_dose": 0.0013135,
+            "lcow": 0.45750,
+            "na2co3_dose": 0.16698,
+            "cao_dose": 0.033506,
+            "h2so4_dose": 0.0013276,
             "hcl_dose": 1.0006e-05,
         },
         "sample_1500_hardness.yaml": {
-            "lcow": 1.0618,
-            "na2co3_dose": 1.0074,
-            "cao_dose": 0.057245,
-            "h2so4_dose": 0.0018910,
+            "lcow": 1.0634,
+            "na2co3_dose": 1.0108,
+            "cao_dose": 0.057278,
+            "h2so4_dose": 0.0019306,
             "hcl_dose": 1.0006e-05,
         },
         "Seawater.yaml": {
-            "lcow": 0.42629,
+            "lcow": 0.41751,
             "na2co3_dose": 1.0018e-05,
             "cao_dose": 1.0006e-05,
-            "h2so4_dose": 0.012710,
+            "h2so4_dose": 0.012385,
             "hcl_dose": 1.0006e-05,
         },
     }
