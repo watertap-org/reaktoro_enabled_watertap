@@ -44,7 +44,7 @@ import idaes.core.util.scaling as iscale
 __author__ = "Alexander V. Dudchenko"
 
 
-def build_case(water, reconcile_using_reaktoro=False):
+def build_case(water, reconcile_using_reaktoro=False, reaktoro_options=None):
     mcas_props, feed_specs = get_source_water_data(f"{water}.yaml")
     m = ConcreteModel()
     m.fs = FlowsheetBlock()
@@ -56,6 +56,7 @@ def build_case(water, reconcile_using_reaktoro=False):
     m.fs.feed = MultiCompFeed(
         default_property_package=m.fs.properties,
         reconcile_using_reaktoro=reconcile_using_reaktoro,
+        reaktoro_options=reaktoro_options,
         **feed_specs,
     )
     m.fs.feed.fix_and_scale()
@@ -206,4 +207,47 @@ def test_with_reaktoro_intialization_feed():
                 1e-3,
             )
             == results["Cl_-"]
+        )
+
+
+@pytest.mark.core
+@pytest.mark.component
+def test_feed_with_dissolved_oxygen():
+    """DO defines redox state of feed, Reaktoro reconciles pE from it"""
+    m = build_case(
+        "sample_Mn_Fe_DO",
+        True,
+        reaktoro_options={
+            "database_file": "wateq4f.dat",
+            "aqueous_phase": {"activity_model": "ActivityModelPhreeqc"},
+        },
+    )
+    iscale.calculate_scaling_factors(m)
+    assert degrees_of_freedom(m) == 0
+    m.fs.feed.initialize()
+    m.fs.feed.report()
+    assert degrees_of_freedom(m) == 0
+    assert m.fs.feed.feed.pE.fixed
+    assert m.fs.feed.feed.dissolved_O2.fixed
+    assert pytest.approx(m.fs.feed.feed.dissolved_O2.value, 1e-5) == 1
+    # 1 mg/L of O2 at 1 L/s
+    assert (
+        pytest.approx(m.fs.feed.feed.flow_mol_dissolved_O2.value, 1e-3) == 1e-3 / 31.998
+    )
+    assert pytest.approx(m.fs.feed.feed.pE.value, 1e-3) == 13.747
+    assert pytest.approx(m.fs.feed.feed.pH.value, 1e-3) == 7.07
+
+
+@pytest.mark.core
+@pytest.mark.unit
+def test_feed_with_dissolved_oxygen_and_pE():
+    mcas_props, feed_specs = get_source_water_data("sample_Mn_Fe_DO.yaml")
+    feed_specs["pE"] = 4
+    m = ConcreteModel()
+    m.fs = FlowsheetBlock()
+    m.fs.properties = MCASParameterBlock(**mcas_props)
+    with pytest.raises(ValueError, match="Provide either pE or dissolved_oxygen"):
+        m.fs.feed = MultiCompFeed(
+            default_property_package=m.fs.properties,
+            **feed_specs,
         )
