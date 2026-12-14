@@ -25,10 +25,12 @@ from idaes.core import (
     FlowsheetBlock,
 )
 
-from watertap.property_models.multicomp_aq_sol_prop_pack import (
+from reaktoro_enabled_watertap.property_models.multicomp_aq_sol_prop_pack import (
     MCASParameterBlock,
     ActivityCoefficientModel,
     DensityCalculation,
+    OsmoticPressureCalculation,
+    ViscosityCalculation,
 )
 
 
@@ -44,13 +46,18 @@ import idaes.core.util.scaling as iscale
 __author__ = "Alexander V. Dudchenko"
 
 
-def build_case(water, reconcile_using_reaktoro=False):
+def build_case(water, reconcile_using_reaktoro=False, seawater_properties=False):
+    """seawater_properties - use seawater density, osmotic pressure and viscosity"""
     mcas_props, feed_specs = get_source_water_data(f"{water}.yaml")
     m = ConcreteModel()
     m.fs = FlowsheetBlock()
 
     mcas_props["activity_coefficient_model"] = ActivityCoefficientModel.ideal
     mcas_props["density_calculation"] = DensityCalculation.constant
+    if seawater_properties:
+        mcas_props["density_calculation"] = DensityCalculation.seawater
+        mcas_props["osmotic_pressure_calculation"] = OsmoticPressureCalculation.seawater
+        mcas_props["viscosity_calculation"] = ViscosityCalculation.seawater
 
     m.fs.properties = MCASParameterBlock(**mcas_props)
     m.fs.feed = MultiCompFeed(

@@ -16,6 +16,7 @@ from reaktoro_enabled_watertap.unit_models.multi_comp_pump_unit import (
 )
 from reaktoro_enabled_watertap.unit_models.multi_comp_ro_unit import (
     MultiCompROUnit,
+    get_ion_elements,
 )
 from reaktoro_enabled_watertap.unit_models.tests.test_multi_comp_feed_product import (
     build_case,
@@ -25,50 +26,54 @@ from reaktoro_pse.core.util_classes.cyipopt_solver import (
 )
 from pyomo.environ import (
     assert_optimal_termination,
-)
-from idaes.core.util.model_statistics import degrees_of_freedom
-
-import idaes.core.util.scaling as iscale
-from pyomo.environ import (
     TransformationFactory,
     value,
     units as pyunits,
 )
+from idaes.core.util.model_statistics import degrees_of_freedom
+from idaes.core.util.exceptions import ConfigurationError
+import idaes.core.util.scaling as iscale
 
 from watertap.costing import WaterTAPCosting
-import watertap.property_models.seawater_prop_pack as sea_water_props
 
 __author__ = "Alexander V. Dudchenko"
 
+LMH = pyunits.L / pyunits.m**2 / pyunits.hr
+# fixed RO inlet pressure, so results do not depend on osmotic pressure based pump
+# pressure guess (same as pressure in prior TDS based RO model test)
+RO_PRESSURE = 19.17 * pyunits.bar
 
-@pytest.mark.core
-@pytest.mark.component
-def test_osmotic_init_pressure():
-    m = build_case("USDA_brackish", True)
-    m.fs.sea_water_prop_pack = sea_water_props.SeawaterParameterBlock()
-    m.fs.pump_unit = MultiCompPumpUnit(
-        default_property_package=m.fs.properties,
-        initialization_pressure="osmotic_pressure",
-    )
+
+def build_and_solve(external_pump=True, costing=False, **ro_kwargs):
+    m = build_case("USDA_brackish", True, seawater_properties=True)
+    if costing:
+        m.fs.costing = WaterTAPCosting()
+        ro_kwargs["default_costing_package"] = m.fs.costing
+    if external_pump:
+        m.fs.pump_unit = MultiCompPumpUnit(
+            default_property_package=m.fs.properties,
+            initialization_pressure=RO_PRESSURE,
+        )
+    elif ro_kwargs.get("add_feed_pump"):
+        ro_kwargs["pump_options"] = {"initialization_pressure": RO_PRESSURE}
     m.fs.ro_unit = MultiCompROUnit(
-        default_property_package=m.fs.properties,
-        ro_property_package=m.fs.sea_water_prop_pack,
+        default_property_package=m.fs.properties, **ro_kwargs
     )
-
-    m.fs.feed.outlet.connect_to(m.fs.pump_unit.inlet)
-    m.fs.pump_unit.outlet.connect_to(m.fs.ro_unit.feed)
-
+    if external_pump:
+        m.fs.feed.outlet.connect_to(m.fs.pump_unit.inlet)
+        m.fs.pump_unit.outlet.connect_to(m.fs.ro_unit.feed)
+    else:
+        m.fs.feed.outlet.connect_to(m.fs.ro_unit.feed)
     TransformationFactory("network.expand_arcs").apply_to(m)
-
-    m.fs.pump_unit.fix_and_scale()
+    if external_pump:
+        m.fs.pump_unit.fix_and_scale()
     m.fs.ro_unit.fix_and_scale()
-
+    assert degrees_of_freedom(m) == 0
     iscale.calculate_scaling_factors(m)
 
     m.fs.feed.initialize()
-    m.fs.pump_unit.initialize()
-
-    m.fs.pump_unit.report()
+    if external_pump:
+        m.fs.pump_unit.initialize()
     m.fs.ro_unit.initialize()
     m.fs.ro_unit.report()
     assert degrees_of_freedom(m) == 0
@@ -78,318 +83,258 @@ def test_osmotic_init_pressure():
     assert_optimal_termination(result)
     m.fs.ro_unit.report()
     assert degrees_of_freedom(m) == 0
-    assert (
-        pytest.approx(
-            value(
-                pyunits.convert(
-                    m.fs.ro_unit.ro_unit.flux_mass_phase_comp_avg[0, "Liq", "H2O"],
-                    to_units=pyunits.kg / (pyunits.m**2 * pyunits.hr),
-                )
-            ),
-            1e-2,
+    return m
+
+
+def flux_lmh(m):
+    return value(
+        pyunits.convert(
+            m.fs.ro_unit.ro_unit.flux_mass_phase_comp_avg[0, "Liq", "H2O"],
+            to_units=pyunits.kg / (pyunits.m**2 * pyunits.hr),
         )
-        == 15.018
     )
 
-    assert (
-        pytest.approx(
-            value(
-                pyunits.convert(
-                    m.fs.ro_unit.ro_unit.inlet.pressure[0], to_units=pyunits.bar
-                )
-            ),
-            1e-2,
+
+def pressure_bar(m):
+    return value(
+        pyunits.convert(m.fs.ro_unit.ro_unit.inlet.pressure[0], to_units=pyunits.bar)
+    )
+
+
+def check_charge_neutrality(m):
+    """permeate and interface are neutral at every node"""
+    ro = m.fs.ro_unit.ro_unit
+    pp = ro.config.property_package
+    for x in ro.difference_elements:
+        for res in [
+            ro.eq_electroneutrality_permeate_node[0, x],
+            ro.eq_electroneutrality_interface_node[0, x],
+        ]:
+            assert abs(value(res.body)) < 1e-8
+
+
+@pytest.mark.core
+@pytest.mark.unit
+def test_get_ion_elements():
+    assert get_ion_elements("Na_+") == {"Na": 1}
+    assert get_ion_elements("SO4_2-") == {"S": 1, "O": 4}
+    assert get_ion_elements("HCO3_-") == {"H": 1, "C": 1, "O": 3}
+    assert get_ion_elements("H4SiO4") == {"H": 4, "Si": 1, "O": 4}
+    with pytest.raises(ValueError):
+        get_ion_elements("Fe(OH)_2+")
+
+
+@pytest.mark.core
+@pytest.mark.unit
+def test_build_options():
+    m = build_case("USDA_brackish", False)
+    m.fs.ro_unit = MultiCompROUnit(
+        default_property_package=m.fs.properties,
+        B_comp={"Ca_2+": 0.01 * LMH, "SO4_2-": 1e-9},
+        add_reaktoro_chemistry=False,
+    )
+    ro = m.fs.ro_unit.ro_unit
+    assert ro._balance_ions == ["Cl_-"]
+    assert not ro.eq_electroneutrality_permeate.active
+    assert not hasattr(m.fs.ro_unit, "ro_feed")  # no translators
+    m.fs.ro_unit.set_fixed_operation()
+    assert value(ro.B_comp[0, "Ca_2+"]) == pytest.approx(0.01 / 3.6e6)
+    assert value(ro.B_comp[0, "SO4_2-"]) == pytest.approx(1e-9)
+    assert value(ro.B_comp[0, "Na_+"]) == pytest.approx(0.126 / 3.6e6)
+    assert ro.B_comp[0, "Na_+"].fixed
+
+    with pytest.raises(ValueError):
+        m.fs.ro_unit_bad = MultiCompROUnit(
+            default_property_package=m.fs.properties,
+            B_comp={"Li_+": 1e-8},
+            add_reaktoro_chemistry=False,
         )
-        == 19.171
+
+
+@pytest.mark.core
+@pytest.mark.unit
+def test_charge_balance_ion_required():
+    from watertap.property_models.multicomp_aq_sol_prop_pack import (
+        MCASParameterBlock,
+    )
+    from pyomo.environ import ConcreteModel
+    from idaes.core import FlowsheetBlock
+
+    m = ConcreteModel()
+    m.fs = FlowsheetBlock()
+    m.fs.properties = MCASParameterBlock(
+        solute_list=["Na_+", "SO4_2-"],
+        mw_data={"H2O": 18e-3, "Na_+": 23e-3, "SO4_2-": 96e-3},
+        charge={"Na_+": 1, "SO4_2-": -2},
+        diffusivity_data={("Liq", "Na_+"): 1.33e-9, ("Liq", "SO4_2-"): 1.07e-9},
+        material_flow_basis="molar",
+    )
+    with pytest.raises(ConfigurationError):
+        m.fs.ro_unit = MultiCompROUnit(
+            default_property_package=m.fs.properties, add_reaktoro_chemistry=False
+        )
+
+
+@pytest.mark.core
+@pytest.mark.component
+def test_default_options():
+    m = build_and_solve()
+    check_charge_neutrality(m)
+    assert m.fs.ro_unit.config.interface_speciation == "water_removal"
+    assert pytest.approx(flux_lmh(m), 1e-2) == FLUX_OSMOTIC
+    assert pytest.approx(pressure_bar(m), 1e-2) == PRESSURE_OSMOTIC
+    ro = m.fs.ro_unit.ro_unit
+    assert pytest.approx(value(ro.scaling_tendency["Calcite"]), 1e-2) == CALCITE_OSMOTIC
+    assert pytest.approx(value(ro.scaling_tendency["Gypsum"]), 1e-2) == GYPSUM_OSMOTIC
+    assert (
+        pytest.approx(value(m.fs.ro_unit.ro_interface_pH), 1e-2) == INTERFACE_PH_OSMOTIC
+    )
+    assert value(m.fs.ro_unit.tds_rejection) > 0.98
+    # seawater osmotic pressure correlation is used at interface
+    sb = ro.feed_side.properties_interface[0, ro.length_domain.last()]
+    assert sb.eq_osm_coeff.active
+    assert 0.8 < value(sb.osm_coeff) < 1
+
+
+@pytest.mark.core
+@pytest.mark.component
+def test_constant_pH():
+    m = build_and_solve(interface_speciation="constant_pH")
+    check_charge_neutrality(m)
+    assert pytest.approx(flux_lmh(m), 1e-2) == FLUX_OSMOTIC
+    ro = m.fs.ro_unit.ro_unit
+    assert (
+        pytest.approx(value(ro.scaling_tendency["Calcite"]), 1e-2)
+        == CALCITE_CONSTANT_PH
     )
     assert (
-        pytest.approx(
-            value(m.fs.ro_unit.ro_unit.scaling_tendency["Calcite"]),
-            1e-2,
-        )
-        == 4.9809
+        pytest.approx(value(ro.scaling_tendency["Gypsum"]), 1e-2) == GYPSUM_CONSTANT_PH
     )
-    assert (
-        pytest.approx(
-            value(m.fs.ro_unit.ro_unit.scaling_tendency["Gypsum"]),
-            1e-2,
-        )
-        == 0.95883
+    # no pH change across feed channel
+    assert value(m.fs.ro_unit.ro_interface_pH) == pytest.approx(
+        value(m.fs.ro_unit.feed_pH), rel=1e-6
     )
-    assert (
-        pytest.approx(
-            value(m.fs.ro_unit.ro_product.pH),
-            1e-2,
-        )
-        == 7.0614
+    assert value(m.fs.ro_unit.product_pH) == pytest.approx(
+        value(m.fs.ro_unit.feed_pH), rel=1e-6
     )
 
 
 @pytest.mark.core
 @pytest.mark.component
 def test_with_integrated_pump_and_erd():
-    m = build_case("USDA_brackish", True)
-    m.fs.sea_water_prop_pack = sea_water_props.SeawaterParameterBlock()
-    m.fs.ro_unit = MultiCompROUnit(
-        default_property_package=m.fs.properties,
-        ro_property_package=m.fs.sea_water_prop_pack,
-        add_feed_pump=True,
-        add_erd=True,
-    )
-
-    m.fs.feed.outlet.connect_to(m.fs.ro_unit.feed)
-
-    TransformationFactory("network.expand_arcs").apply_to(m)
-
-    m.fs.ro_unit.fix_and_scale()
-
-    assert degrees_of_freedom(m) == 0
-
-    iscale.calculate_scaling_factors(m)
-
-    m.fs.feed.initialize()
-    m.fs.ro_unit.initialize()
-    m.fs.ro_unit.report()
-    assert degrees_of_freedom(m) == 0
-
-    solver = get_cyipopt_watertap_solver()
-    result = solver.solve(m, tee=True)
-    assert_optimal_termination(result)
-    m.fs.ro_unit.report()
-    assert degrees_of_freedom(m) == 0
+    m = build_and_solve(external_pump=False, add_feed_pump=True, add_erd=True)
+    check_charge_neutrality(m)
+    assert pytest.approx(flux_lmh(m), 1e-2) == FLUX_PUMP_ERD
+    assert pytest.approx(pressure_bar(m), 1e-2) == PRESSURE_PUMP_ERD
+    ro = m.fs.ro_unit.ro_unit
     assert (
-        pytest.approx(
-            value(
-                pyunits.convert(
-                    m.fs.ro_unit.ro_unit.flux_mass_phase_comp_avg[0, "Liq", "H2O"],
-                    to_units=pyunits.kg / (pyunits.m**2 * pyunits.hr),
-                )
-            ),
-            1e-2,
-        )
-        == 15.017
+        pytest.approx(value(ro.scaling_tendency["Calcite"]), 1e-2) == CALCITE_PUMP_ERD
     )
-
-    assert (
-        pytest.approx(
-            value(
-                pyunits.convert(
-                    m.fs.ro_unit.ro_unit.inlet.pressure[0], to_units=pyunits.bar
-                )
-            ),
-            1e-2,
-        )
-        == 19.790
-    )
-    assert (
-        pytest.approx(
-            value(m.fs.ro_unit.ro_unit.scaling_tendency["Calcite"]),
-            1e-2,
-        )
-        == 6.1357
-    )
-    assert (
-        pytest.approx(
-            value(m.fs.ro_unit.ro_unit.scaling_tendency["Gypsum"]),
-            1e-2,
-        )
-        == 1.1484
-    )
-    assert (
-        pytest.approx(
-            value(m.fs.ro_unit.ro_product.pH),
-            1e-2,
-        )
-        == 7.0599
-    )
+    assert pytest.approx(value(ro.scaling_tendency["Gypsum"]), 1e-2) == GYPSUM_PUMP_ERD
 
 
 @pytest.mark.core
 @pytest.mark.component
 def test_user_options():
-    m = build_case("USDA_brackish", True)
-    m.fs.sea_water_prop_pack = sea_water_props.SeawaterParameterBlock()
-    m.fs.pump_unit = MultiCompPumpUnit(
-        default_property_package=m.fs.properties,
-        initialization_pressure="osmotic_pressure",
-    )
-    m.fs.ro_unit = MultiCompROUnit(
-        default_property_package=m.fs.properties,
-        ro_property_package=m.fs.sea_water_prop_pack,
+    m = build_and_solve(
         selected_scalants={"Brucite": 1, "Calcite": 1},
         build_monotonic_cp_constraint=False,
         ro_options_dict={"finite_elements": 5},
+        charge_balance={"cation": "Na_+", "anion": "Cl_-", "ratio": 1},
+        B_comp={"Ca_2+": 0.05 * LMH, "Mg_2+": 0.05 * LMH, "SO4_2-": 0.03 * LMH},
     )
-
-    m.fs.feed.outlet.connect_to(m.fs.pump_unit.inlet)
-    m.fs.pump_unit.outlet.connect_to(m.fs.ro_unit.feed)
-
-    TransformationFactory("network.expand_arcs").apply_to(m)
-
-    m.fs.pump_unit.fix_and_scale()
-    m.fs.ro_unit.fix_and_scale()
-
-    iscale.calculate_scaling_factors(m)
-
-    m.fs.feed.initialize()
-    m.fs.pump_unit.initialize()
-
-    m.fs.pump_unit.report()
-    m.fs.ro_unit.initialize()
-    m.fs.ro_unit.report()
-    assert degrees_of_freedom(m) == 0
-
-    solver = get_cyipopt_watertap_solver()
-    result = solver.solve(m, tee=True)
-    assert_optimal_termination(result)
-    m.fs.ro_unit.report()
-    assert degrees_of_freedom(m) == 0
-    assert (
-        len(m.fs.ro_unit.ro_unit.length_domain) == 6
-    )  # we have 5 finite elements + 1 for 0th node
-
-    assert (
-        pytest.approx(
-            value(
-                pyunits.convert(
-                    m.fs.ro_unit.ro_unit.flux_mass_phase_comp_avg[0, "Liq", "H2O"],
-                    to_units=pyunits.kg / (pyunits.m**2 * pyunits.hr),
-                )
-            ),
-            1e-2,
+    check_charge_neutrality(m)
+    ro = m.fs.ro_unit.ro_unit
+    # we have 5 finite elements + 1 for 0th node
+    assert len(ro.length_domain) == 6
+    # pair shares charge correction
+    for x in ro.difference_elements:
+        assert value(ro.charge_flux_correction[0, x, "Na_+"]) == pytest.approx(
+            value(ro.charge_flux_correction[0, x, "Cl_-"]), rel=1e-5
         )
-        == 15.017
+    # lower B for divalent ions gives higher rejection
+    assert value(ro.rejection_phase_comp[0, "Liq", "SO4_2-"]) > value(
+        ro.rejection_phase_comp[0, "Liq", "Na_+"]
     )
+    assert pytest.approx(flux_lmh(m), 1e-2) == FLUX_USER
+    assert pytest.approx(value(ro.scaling_tendency["Calcite"]), 1e-2) == CALCITE_USER
+    assert pytest.approx(value(ro.scaling_tendency["Brucite"]), 1e-2) == BRUCITE_USER
 
+
+@pytest.mark.core
+@pytest.mark.component
+def test_water_removal_with_bulk_pH():
+    m = build_and_solve(use_bulkcomp_for_effluent_pH=True)
+    check_charge_neutrality(m)
+    ro = m.fs.ro_unit.ro_unit
+    assert pytest.approx(flux_lmh(m), 1e-2) == FLUX_OSMOTIC
+    assert pytest.approx(value(ro.scaling_tendency["Calcite"]), 1e-2) == CALCITE_OSMOTIC
+    assert pytest.approx(value(ro.scaling_tendency["Gypsum"]), 1e-2) == GYPSUM_OSMOTIC
     assert (
-        pytest.approx(
-            value(
-                pyunits.convert(
-                    m.fs.ro_unit.ro_unit.inlet.pressure[0], to_units=pyunits.bar
-                )
-            ),
-            1e-2,
-        )
-        == 19.171
+        pytest.approx(value(m.fs.ro_unit.ro_interface_pH), 1e-2) == INTERFACE_PH_OSMOTIC
     )
-    assert (
-        pytest.approx(
-            value(m.fs.ro_unit.ro_unit.scaling_tendency["Calcite"]),
-            1e-2,
+    assert pytest.approx(value(m.fs.ro_unit.retentate_pH), 1e-2) == RETENTATE_PH_BULK
+    # bulk water removed equals permeate water (mass balance), interface removes more
+    permeate_water = value(ro.mixed_permeate[0].flow_mol_phase_comp["Liq", "H2O"])
+    assert value(ro.bulk_water_removed) == pytest.approx(permeate_water, rel=1e-6)
+    assert value(ro.interface_water_removed) > permeate_water
+
+
+@pytest.mark.core
+@pytest.mark.unit
+def test_invalid_speciation_options():
+    m = build_case("USDA_brackish", False)
+    with pytest.raises(ConfigurationError):
+        m.fs.ro_unit = MultiCompROUnit(
+            default_property_package=m.fs.properties, interface_speciation="other"
         )
-        == 4.5771
-    )
-    assert (
-        pytest.approx(
-            value(m.fs.ro_unit.ro_unit.scaling_tendency["Brucite"]),
-            1e-2,
+    with pytest.raises(ConfigurationError):
+        m.fs.ro_unit_bulk = MultiCompROUnit(
+            default_property_package=m.fs.properties,
+            interface_speciation="constant_pH",
+            use_bulkcomp_for_effluent_pH=True,
         )
-        == 1.1541e-06
-    )
-    assert (
-        pytest.approx(
-            value(m.fs.ro_unit.ro_product.pH),
-            1e-2,
-        )
-        == 7.0615
-    )
 
 
 @pytest.mark.core
 @pytest.mark.component
 def test_costing():
-    m = build_case("USDA_brackish", True)
-    m.fs.costing = WaterTAPCosting()
-    m.fs.sea_water_prop_pack = sea_water_props.SeawaterParameterBlock()
-    m.fs.pump_unit = MultiCompPumpUnit(
-        default_property_package=m.fs.properties,
-        initialization_pressure="osmotic_pressure",
-    )
-    m.fs.ro_unit = MultiCompROUnit(
-        default_property_package=m.fs.properties,
-        ro_property_package=m.fs.sea_water_prop_pack,
-        default_costing_package=m.fs.costing,
+    m = build_and_solve(costing=True)
+    ro = m.fs.ro_unit.ro_unit
+    assert pytest.approx(flux_lmh(m), 1e-2) == FLUX_OSMOTIC
+    assert pytest.approx(value(ro.costing.capital_cost), 1e-2) == CAPEX
+    assert pytest.approx(value(ro.costing.fixed_operating_cost), 1e-2) == OPEX
+
+
+@pytest.mark.core
+@pytest.mark.component
+def test_without_reaktoro():
+    m = build_and_solve(add_reaktoro_chemistry=False)
+    check_charge_neutrality(m)
+    assert pytest.approx(flux_lmh(m), 1e-2) == FLUX_OSMOTIC
+    # retentate pH equals feed pH without reaktoro
+    assert value(m.fs.ro_unit.retentate_pH) == pytest.approx(
+        value(m.fs.ro_unit.feed_pH)
     )
 
-    m.fs.feed.outlet.connect_to(m.fs.pump_unit.inlet)
-    m.fs.pump_unit.outlet.connect_to(m.fs.ro_unit.feed)
 
-    TransformationFactory("network.expand_arcs").apply_to(m)
-
-    m.fs.pump_unit.fix_and_scale()
-    m.fs.ro_unit.fix_and_scale()
-
-    iscale.calculate_scaling_factors(m)
-
-    m.fs.feed.initialize()
-    m.fs.pump_unit.initialize()
-
-    m.fs.pump_unit.report()
-    m.fs.ro_unit.initialize()
-    m.fs.ro_unit.report()
-    assert degrees_of_freedom(m) == 0
-
-    solver = get_cyipopt_watertap_solver()
-    result = solver.solve(m, tee=True)
-    assert_optimal_termination(result)
-    m.fs.ro_unit.report()
-    assert degrees_of_freedom(m) == 0
-    assert (
-        pytest.approx(
-            value(
-                pyunits.convert(
-                    m.fs.ro_unit.ro_unit.flux_mass_phase_comp_avg[0, "Liq", "H2O"],
-                    to_units=pyunits.kg / (pyunits.m**2 * pyunits.hr),
-                )
-            ),
-            1e-2,
-        )
-        == 15.018
-    )
-
-    assert (
-        pytest.approx(
-            value(
-                pyunits.convert(
-                    m.fs.ro_unit.ro_unit.inlet.pressure[0], to_units=pyunits.bar
-                )
-            ),
-            1e-2,
-        )
-        == 19.171
-    )
-    assert (
-        pytest.approx(
-            value(m.fs.ro_unit.ro_unit.scaling_tendency["Calcite"]),
-            1e-2,
-        )
-        == 4.9809
-    )
-    assert (
-        pytest.approx(
-            value(m.fs.ro_unit.ro_unit.scaling_tendency["Gypsum"]),
-            1e-2,
-        )
-        == 0.95883
-    )
-    assert (
-        pytest.approx(
-            value(m.fs.ro_unit.ro_product.pH),
-            1e-2,
-        )
-        == 7.0614
-    )
-    assert (
-        pytest.approx(
-            value(m.fs.ro_unit.ro_unit.costing.capital_cost),
-            1e-2,
-        )
-        == 8832.2
-    )
-    assert (
-        pytest.approx(
-            value(m.fs.ro_unit.ro_unit.costing.fixed_operating_cost),
-            1e-2,
-        )
-        == 883.22
-    )
+# expected values (seawater density, osmotic pressure and viscosity, fixed pressure)
+FLUX_OSMOTIC = 15.018
+PRESSURE_OSMOTIC = 19.17
+CALCITE_OSMOTIC = 4.9122
+GYPSUM_OSMOTIC = 0.94906
+INTERFACE_PH_OSMOTIC = 7.0304
+RETENTATE_PH_BULK = 7.0344
+CALCITE_CONSTANT_PH = 5.6066
+GYPSUM_CONSTANT_PH = 0.97695
+FLUX_PUMP_ERD = 15.018
+PRESSURE_PUMP_ERD = 19.17
+CALCITE_PUMP_ERD = 4.9122
+GYPSUM_PUMP_ERD = 0.94906
+# NOTE: with 5 finite elements RO initialization converges to higher recovery
+# (~79%, inlet velocity ~0.05 m/s) than with default 10 elements (~61%)
+FLUX_USER = 15.014
+CALCITE_USER = 12.774
+BRUCITE_USER = 1.4462e-06
+CAPEX = 8745.6
+OPEX = 874.56

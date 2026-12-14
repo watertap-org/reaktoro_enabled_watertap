@@ -43,12 +43,13 @@ from pyomo.environ import (
     TransformationFactory,
     units as pyunits,
 )
-from watertap.property_models.multicomp_aq_sol_prop_pack import (
+from reaktoro_enabled_watertap.property_models.multicomp_aq_sol_prop_pack import (
     MCASParameterBlock,
     ActivityCoefficientModel,
     DensityCalculation,
+    OsmoticPressureCalculation,
+    ViscosityCalculation,
 )
-from watertap.property_models.seawater_prop_pack import SeawaterParameterBlock
 from idaes.core.util.model_statistics import degrees_of_freedom
 
 from watertap.costing import WaterTAPCosting
@@ -128,7 +129,10 @@ def main(
 
 
 def enable_multi_process_reaktoro(
-    m, rkt_hessian_type="SR1", bfgs_initialization_type="GaussNewton"
+    m,
+    rkt_hessian_type="SR1",
+    bfgs_initialization_type="GaussNewton",
+    rkt_backend="trust_region",
 ):
     """Enables use of parallel solves for reaktoro blocks,
     in RO mode there will be 3 reaktoro blocks
@@ -157,6 +161,7 @@ def enable_multi_process_reaktoro(
 
     m.reaktoro_manager = ReaktoroBlockManager(
         hessian_options=opt,
+        backend=rkt_backend,
     )
 
     rkt_options["reaktoro_block_manager"] = m.reaktoro_manager
@@ -173,6 +178,7 @@ def build_model(
     acidification_reagents=["HCl", "H2SO4"],
     feed_flow_rate=5000 * pyunits.m**3 / pyunits.day,
     system_costing="watertap_default",
+    rkt_backend="trust_region",
 ):
     """Builds the flowsheet model for the softening-acidification-RO process.
     Args:
@@ -195,6 +201,7 @@ def build_model(
         acidification_reagents (list): List of reagents to use in the acidification unit.
         feed_flow_rate: volumetric flow rate of the feed water to the system.
         system_costing (str): Costing method for softening and acidification units. (watertap_default, or Amusat_et_al_2024)
+        rkt_backend (str): reaktoro-pse solve backend, trust_region (default) or graybox.
     """
 
     mcas_props, feed_specs = get_source_water_data(water_case)
@@ -206,7 +213,10 @@ def build_model(
         else:
             feed_specs["volumetric_flowrate"] = feed_flow_rate
     mcas_props["activity_coefficient_model"] = ActivityCoefficientModel.ideal
-    mcas_props["density_calculation"] = DensityCalculation.constant
+    # seawater density, osmotic pressure and viscosity (used by RO)
+    mcas_props["density_calculation"] = DensityCalculation.seawater
+    mcas_props["osmotic_pressure_calculation"] = OsmoticPressureCalculation.seawater
+    mcas_props["viscosity_calculation"] = ViscosityCalculation.seawater
 
     m = ConcreteModel()
     m.water_case = water_case
@@ -217,22 +227,22 @@ def build_model(
         m.solver_limited_memory = False
     m.solver_limited_memory_scalar = bfgs_initialization_type
     rkt_options = {
+        "backend": rkt_backend,
         "hessian_options": {
             "hessian_type": rkt_hessian_type,
             "bfgs_initialization_type": bfgs_initialization_type,
-        }
+        },
     }
     if bfgs_initialization_type == "constant":
         rkt_options["hessian_options"]["bfgs_init_const_hessian_value"] = 1e-16
     if multi_process_reaktoro:
         rkt_options = enable_multi_process_reaktoro(
-            m, rkt_hessian_type, bfgs_initialization_type
+            m, rkt_hessian_type, bfgs_initialization_type, rkt_backend
         )
 
     m.fs = FlowsheetBlock()
     m.fs.costing = WaterTAPCosting()
     m.fs.properties = MCASParameterBlock(**mcas_props)
-    m.fs.ro_properties = SeawaterParameterBlock()
     m.fs.feed = MultiCompFeed(
         default_property_package=m.fs.properties,
         reconcile_using_reaktoro=True,
@@ -290,7 +300,6 @@ def build_model(
     m.fs.ro_unit = MultiCompROUnit(
         default_property_package=m.fs.properties,
         default_costing_package=m.fs.costing,
-        ro_property_package=m.fs.ro_properties,
         selected_scalants={"Calcite": 1, "Gypsum": 1},
         use_interfacecomp_for_effluent_pH=True,
         reaktoro_options=rkt_options,
@@ -313,7 +322,6 @@ def build_model(
         m.fs.hpro_unit = MultiCompROUnit(
             default_property_package=m.fs.properties,
             default_costing_package=m.fs.costing,
-            ro_property_package=m.fs.ro_properties,
             selected_scalants={"Calcite": 1, "Gypsum": 1},
             reaktoro_options=rkt_options,
             use_interfacecomp_for_effluent_pH=True,
@@ -484,11 +492,11 @@ def fix_and_scale(m):
     max_ph = 11
     iscale.calculate_scaling_factors(m)
     m.fs.softening_unit.precipitation_reactor.alkalinity.setlb(10)
-    m.fs.ro_unit.ro_feed.pH.setlb(6)
-    m.fs.ro_unit.ro_feed.pH.setub(max_ph)
+    m.fs.ro_unit.feed_pH.setlb(6)
+    m.fs.ro_unit.feed_pH.setub(max_ph)
     if m.fs.find_component("hp_pump_unit") is not None:
-        m.fs.hpro_unit.ro_feed.pH.setlb(6)
-        m.fs.hpro_unit.ro_feed.pH.setub(max_ph)
+        m.fs.hpro_unit.feed_pH.setlb(6)
+        m.fs.hpro_unit.feed_pH.setub(max_ph)
     m.fs.softening_unit.precipitation_reactor.pH["outlet"].setlb(6)
     m.fs.softening_unit.precipitation_reactor.pH["outlet"].setub(max_ph)
     assert degrees_of_freedom(m) == 0
