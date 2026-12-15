@@ -1,0 +1,51 @@
+# from electrodialysis_1stack flowsheet in watertap
+# electrical_mobility = |z| F D / RT (Einstein relation, 298.15 K)
+volumetric_flowrate: 0.08726345999999996 # L/s
+pH: 7.2
+temperature: 298.15 # K
+solvent_list:
+  H2O:
+    molecular_weight (kg/mol): 0.01801528
+solute_list:
+  Na_+:
+    concentration (mg/L): 3890.288
+    diffusivity: 1.33e-09
+    elemental charge: 1
+    molecular_weight (kg/mol): 0.022989769
+    electrical_mobility (m/(V*s)): 5.19e-8
+  Cl_-:
+    concentration (mg/L): 6004.57
+    diffusivity: 2.03e-09
+    elemental charge: -1
+    molecular_weight (kg/mol): 0.0355
+    electrical_mobility (m/(V*s)): 7.92e-8
+  Ca_2+:
+    concentration (mg/L): 167.40000000000003
+    diffusivity: 7.53e-10
+    elemental charge: 2
+    molecular_weight (kg/mol): 0.040078
+    electrical_mobility (m/(V*s)): 6.17e-8
+  HCO3_-:
+    concentration (mg/L): 74.03
+    diffusivity: 1.18e-09
+    elemental charge: -1
+    molecular_weight (kg/mol): 0.0610168
+    electrical_mobility (m/(V*s)): 4.61e-8
+  K_+:
+    concentration (mg/L): 5.5
+    diffusivity: 1.957e-09
+    elemental charge: 1
+    molecular_weight (kg/mol): 0.0390983
+    electrical_mobility (m/(V*s)): 7.62e-8
+  Mg_2+:
+    concentration (mg/L): 19.920000000000005
+    diffusivity: 7.05e-10
+    elemental charge: 2
+    molecular_weight (kg/mol): 0.024305
+    electrical_mobility (m/(V*s)): 5.50e-8
+  SO4_2-:
+    concentration (mg/L): 1200.0
+    diffusivity: 1.07e-09
+    elemental charge: -2
+    molecular_weight (kg/mol): 0.09606
+    electrical_mobility (m/(V*s)): 8.29e-8
