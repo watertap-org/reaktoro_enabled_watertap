@@ -14,7 +14,7 @@ dependencies = [
     "pyyaml",
     "idaes-pse>=2.5.0",
     "watertap>=1.0.0",
-    "reaktoro-pse @ git+https://github.com/watertap-org/reaktoro-pse.git",
+    "reaktoro_pse @ git+https://github.com/avdudchenko/reaktoro-pse.git@try_trust_region",
 ]
 
 [tool.pytest.ini_options]
